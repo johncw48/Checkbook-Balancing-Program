@@ -1,0 +1,198 @@
+<!--
+Page: import.html
+Purpose: Modal dialog for uploading CSV, choosing duplicate strategy, previewing, and importing.
+Accessibility: Proper labels, keyboard-focusable controls, ARIA live region for status.
+-->
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top">
+    <style>
+      /* Base styles */
+      * {
+        box-sizing: border-box;
+      }
+
+      html, body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        margin: 0;
+        padding: 0;
+      }
+
+      button {
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid #ccc;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        opacity: .6;
+        cursor: not-allowed;
+      }
+
+      fieldset {
+        border-radius: 8px;
+      }
+
+      /* Page-specific styles */
+      .row { margin: 8px 0; }
+      .muted { opacity: .8; font-size: 12px; }
+      .danger { color: #b00020; }
+      .ok { color: #2e7d32; }
+      .flex { display: flex; gap: 8px; align-items: center; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .box { border: 1px solid #ddd; border-radius: 8px; padding: 8px; }
+      .hidden { display: none; }
+    </style>
+  </head>
+  <body>
+    <h2>Import Bank CSV</h2>
+
+    <div class="row">
+      <label for="file">Choose CSV file</label><br>
+      <input id="file" type="file" accept=".csv" />
+      <div class="muted">Expected bank export with header lines and columns: Date, Description, Amount, Running Balance. Transaction IDs are auto-generated.</div>
+    </div>
+
+    <fieldset class="row box">
+      <legend>Duplicate Handling</legend>
+      <label class="flex"><input type="radio" name="dupe" value="skip" checked> Skip duplicates</label>
+      <label class="flex"><input type="radio" name="dupe" value="all"> Import all (include duplicates)</label>
+      <label class="flex"><input type="radio" name="dupe" value="review"> Review duplicates</label>
+      <div id="dupeHelp" class="muted">Duplicates are matched by Date + Description + Amount.</div>
+    </fieldset>
+
+    <div class="row flex">
+      <button id="btnPreview">Preview</button>
+      <button id="btnImport" disabled>Import</button>
+      <button id="btnClose" type="button" onclick="google.script.host.close()">Close</button>
+    </div>
+
+    <div id="status" class="row mono" aria-live="polite"></div>
+
+    <div id="reviewPanel" class="row box hidden">
+      <h3>Review Duplicates</h3>
+      <div id="dupeList" class="mono" style="max-height:160px; overflow:auto;"></div>
+    </div>
+
+    <script>
+      function runServer(fn) {
+        var args = Array.prototype.slice.call(arguments, 1);
+        return new Promise(function(resolve, reject) {
+          var runner = google.script.run.withSuccessHandler(resolve)
+                           .withFailureHandler(function(err) {
+                             var msg = (err && err.error && err.error.message) || (err && err.message) || String(err);
+                             reject(msg);
+                           })[fn];
+          runner.apply(null, args);
+        });
+      }
+
+      const state = {
+        name: null,
+        csvText: null,
+        strategy: 'skip',
+        allowKeys: new Set()
+      };
+
+      const el = (id) => document.getElementById(id);
+      const btnPreview = el('btnPreview');
+      const btnImport  = el('btnImport');
+      const statusEl   = el('status');
+      const reviewPanel= el('reviewPanel');
+      const dupeList   = el('dupeList');
+
+      document.querySelectorAll('input[name=dupe]').forEach(r => {
+        r.addEventListener('change', () => {
+          state.strategy = document.querySelector('input[name=dupe]:checked').value;
+          toggleReview(false);
+        });
+      });
+
+      el('file').addEventListener('change', async (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        state.name = f.name;
+        state.csvText = await f.text();
+        status('File selected: ' + f.name);
+        btnImport.disabled = true;
+      });
+
+      btnPreview.addEventListener('click', async () => {
+        if (!state.csvText) {
+          status('Please choose a CSV file first.', true);
+          return;
+        }
+        try {
+          status('Previewing…');
+          const res = await runServer('previewCsv', { name: state.name, csvText: state.csvText, strategy: state.strategy });
+          if (!res.ok) throw new Error(res.error && res.error.message || 'Preview failed');
+          const { dupeCount, total, duplicates } = res.data;
+          status(`Found ${total} transactions; ${dupeCount} duplicate(s).`, dupeCount ? 'warn' : false);
+          if (state.strategy === 'review' && duplicates && duplicates.length) {
+            renderDuplicates(duplicates);
+            toggleReview(true);
+          } else {
+            toggleReview(false);
+          }
+          btnImport.disabled = false;
+        } catch (e) {
+          status(String(e), true);
+        }
+      });
+
+      btnImport.addEventListener('click', async () => {
+        if (!state.csvText) {
+          status('Please choose a CSV file first.', true);
+          return;
+        }
+        try {
+          status('Importing…');
+          const allowKeys = Array.from(state.allowKeys);
+          const res = await runServer('importCsv', {
+            name: state.name, csvText: state.csvText, strategy: state.strategy, allowKeys
+          });
+          if (!res.ok) throw new Error(res.error && res.error.message || 'Import failed');
+          const d = res.data;
+          status(`Import complete. Added ${d.written} transactions, skipped ${d.skipped} duplicates.`);
+          btnImport.disabled = true;
+        } catch (e) {
+          status(String(e), true);
+        }
+      });
+
+      function renderDuplicates(keys) {
+        state.allowKeys.clear();
+        dupeList.innerHTML = '';
+        keys.forEach(k => {
+          const line = document.createElement('div');
+          const id = 'k_' + btoa(k).replace(/=/g,'');
+          line.innerHTML = `<label><input type="checkbox" id="${id}"> ${escapeHtml(k)}</label>`;
+          dupeList.appendChild(line);
+          line.querySelector('input').addEventListener('change', (ev) => {
+            if (ev.target.checked) state.allowKeys.add(k);
+            else state.allowKeys.delete(k);
+          });
+        });
+      }
+
+      function toggleReview(show) {
+        reviewPanel.classList.toggle('hidden', !show);
+        if (!show) {
+          dupeList.innerHTML = '';
+          state.allowKeys.clear();
+        }
+      }
+
+      function status(msg, isErr) {
+        statusEl.textContent = msg;
+        statusEl.className = 'row mono ' + (isErr === true ? 'danger' : isErr === 'warn' ? '' : 'ok');
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      }
+    </script>
+  </body>
+</html>
